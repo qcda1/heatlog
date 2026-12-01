@@ -1,0 +1,61 @@
+[general]
+db = ~/heatlog/heatlog.db
+timezone = America/Toronto
+# base des degrés-jours de chauffage (°C)
+hdd_base = 18.0
+# journal (rotation 5 × 2 Mo) ; DEBUG pour tout tracer, ou -v à la ligne de commande
+log_file = ~/heatlog/heatlog.log
+log_level = INFO
+
+[ha]
+url = http://192.168.2.19:8123
+# Profil utilisateur HA > Sécurité > Jetons d'accès longue durée
+token = VOTRE_JETON_HA
+# publie les résultats de la veille en entités sensor.heatlog_*
+publish = true
+
+[venstar]
+# échantillons chaque minute : « ha » (via l'intégration Venstar, recommandé) ou « direct »
+source = ha
+# API directe : seulement pour les durées de fonctionnement, une fois par jour
+url = http://192.168.3.45
+user =
+password =
+# ts des runtimes = minuit qui termine la journée (à confirmer avec le menu Runtimes du thermostat)
+runtime_ts_is_day_end = true
+
+[entities]
+# consommation = compteur négatif - compteur positif (pinces inversées)
+tp_neg = sensor.thermopompe_energy_negative
+tp_pos = sensor.thermopompe_energy_positive
+fournaise_neg = sensor.fournaise_energy_negative
+fournaise_pos = sensor.fournaise_energy_positive
+chauffeeau_neg = sensor.chauffeeau_energy_negative
+chauffeeau_pos = sensor.chauffeeau_energy_positive
+borne_neg = sensor.borne_energy_negative
+borne_pos = sensor.borne_energy_positive
+t_ext = sensor.rtl433_79_temperature
+t_salon = sensor.rtl433_2029_temperature
+# échantillonnés chaque minute par « poll » (API REST de HA)
+t_entree = sensor.espwroom01_entreechaufferie
+t_sortie = sensor.espwroom01_sortiechaufferie
+p_tp = sensor.thermopompe_power_signed
+p_fournaise = sensor.fournaise_power_signed
+# thermostat Venstar dans HA
+venstar_climate = climate.maison_principal
+venstar_outdoor = sensor.maison_principal_outdoor_temperature
+venstar_stage = sensor.maison_principal_etage_actif
+# optionnels (SDP810) : laisser vide si absent, en Pa
+dp_filtre =
+dp_statique =
+# Notion de coûts avec Hydro-Québec
+maison = sensor.home_energy_meter_electric_consumption_kwh
+hq_jour_periode = sensor.maison_hydro_quebec_maison_jour_periode_facturation
+laveuse_neg = 
+secheuse_neg =
+
+[mode]
+# en dessous de ce seuil de kWh thermopompe, la journée est classée « fournaise »
+tp_min_kwh = 0.5
+# en dessous de ce total de chauffage, la journée est classée « aucun »
+heat_min_kwh = 1.0

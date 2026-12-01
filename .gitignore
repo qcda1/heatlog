@@ -1,0 +1,7 @@
+.venv/
+*.db
+*.db-wal
+*.db-shm
+*.log
+heatlog.ini
+__pycache__/
