@@ -1,19 +1,34 @@
-# heatlog v2 — thermopompe vs fournaise
+# heatlog — thermopompe vs fournaise, performance et coûts
 
 Journal SQLite sur rasp02b :
-- énergie électrique (ha_jsy, via les statistiques HA) ;
-- températures extérieure et du salon (rtl433), thermostat Venstar T7900 (API locale) ;
+- énergie électrique par charge (ha_jsy, via les statistiques HA) et de toute la maison ;
+- températures extérieure et du salon (rtl433), thermostat Venstar T7900 (via HA ou API locale) ;
 - **air de la fournaise** (DS18B20 entrée/sortie + puissances) → chaleur livrée, COP, puissance du ventilateur, encrassement du filtre ;
+- **COP comparé au catalogue** du fabricant (Amana ASZ160241L) à la même température extérieure ;
+- **coûts au tarif D d'Hydro-Québec** par jour, par charge et pour la période de facturation en cours ;
 - ΔP filtre / pression statique (SDP810), optionnel.
 
-## Installation ou mise à jour (rasp02b)
+## Installation (rasp02b)
 
 ```bash
+git clone git@github.com:qcda1/heatlog.git ~/heatlog
 cd ~/heatlog
-python3 -m venv .venv && .venv/bin/pip install websocket-client   # si pas déjà fait
-# remplacer heatlog.py ; ajouter dans heatlog.ini les nouvelles clés de [entities] et « publish » de [ha]
-.venv/bin/python heatlog.py init        # migre la base v1 sans perte (colonnes ajoutées)
-.venv/bin/python heatlog.py param list
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+cp heatlog.ini.example heatlog.ini && chmod 600 heatlog.ini   # puis y mettre le jeton HA et les entités
+.venv/bin/python heatlog.py init
+.venv/bin/python heatlog.py diag
+```
+
+`heatlog.ini`, la base (`*.db`), les journaux et `.venv/` sont exclus du dépôt (`.gitignore`) :
+`heatlog.ini` contient le jeton d'accès à HA. Garder `heatlog.ini.example` à jour, sans jeton ni mot de passe,
+quand une clé est ajoutée.
+
+## Mise à jour
+
+```bash
+cd ~/heatlog && git pull
+.venv/bin/python heatlog.py init        # migre la base sans perte (colonnes et paramètres ajoutés)
+.venv/bin/python heatlog.py daily --from <date>   # recalcule les journées touchées
 ```
 
 Cron (`crontab -e`) :
@@ -41,6 +56,33 @@ Le journal (`log_file`, rotation 5 × 2 Mo) reçoit tous les avertissements et l
 Niveau par défaut `log_level = INFO` dans `[general]` ; `-v` force DEBUG pour une exécution.
 À la console, une ligne par message ; sous cron, seuls les avertissements et erreurs sont écrits dans `poll.log`.
 
+## Configuration (`heatlog.ini`)
+
+Sections `[general]`, `[ha]`, `[venstar]`, `[mode]` : voir `heatlog.ini.example`.
+
+Clés de `[entities]` (les compteurs d'énergie absents sont ignorés) :
+
+| Clé | Rôle |
+|---|---|
+| `tp_neg`, `tp_pos`, `fournaise_neg`, `fournaise_pos` | énergie thermopompe et fournaise (jsy10) |
+| `chauffeeau_neg`, `chauffeeau_pos`, `borne_neg`, `borne_pos` | énergie chauffe-eau et borne (2e JSY) |
+| `laveuse_neg`, `laveuse_pos`, `secheuse_neg`, `secheuse_pos` | énergie laveuse et sécheuse (3e JSY, à venir) |
+| `maison` | énergie de toute la maison (kWh, avec statistiques long terme) : base du calcul des coûts |
+| `t_ext`, `t_salon` | températures rtl433 |
+| `venstar_climate`, `venstar_outdoor`, `venstar_stage` | thermostat via HA (`[venstar] source = ha`) |
+| `t_entree`, `t_sortie`, `p_tp`, `p_fournaise`, `dp_filtre`, `dp_statique` | échantillons air (`poll`) |
+| `hq_jour_periode` | `sensor.maison_hydro_quebec_maison_jour_periode_facturation` : début de la période de facturation |
+
+Pour chaque compteur JSY, `*_neg` est compté en positif et `*_pos` en négatif (pinces inversées).
+
+Section facultative `[catalogue]` : remplace la courbe COP intégrée (paires °F:COP).
+
+```ini
+[catalogue]
+points_f = -5:1.43, 0:1.71, 5:1.98, 10:2.24, 15:2.50, 17:2.60, 20:2.67, 25:2.80, 30:2.98,
+           35:3.23, 40:3.54, 45:3.87, 47:4.00, 50:4.17, 55:4.43, 60:4.68, 65:4.94
+```
+
 ## Paramètres ajustables (datés)
 
 Chaque paramètre a une date d'entrée en vigueur ; un recalcul utilise la valeur valide pour chaque journée.
@@ -65,6 +107,18 @@ heatlog.py daily --from 2026-11-28                  # recalcule avec les nouvell
 | `p_aux_w`, `p_tp_on_w`, `p_blower_on_w` | 2000, 300, 60 | seuils de détection du mode |
 | `blower_settle_s` | 120 | rampe ignorée après un démarrage |
 | `filtre_baseline_jours`, `filtre_seuil` | 3, 1,25 | référence et seuil d'alerte du filtre |
+| `prix_t1`, `prix_t2` | 0,07065, 0,11142 $/kWh (2026) | tarif D, 1re tranche et reste de l'énergie, avant taxes |
+| `seuil_t1_kwh` | 40 | kWh par jour au prix de la 1re tranche |
+| `frais_acces_jour` | 0,46154 $ | frais d'accès au réseau par jour |
+| `taxes` | 0,14975 | TPS 5 % + TVQ 9,975 % |
+
+Les prix du tarif D changent chaque 1er avril. Les grilles 2025 et 2026 sont inscrites par `init` ;
+pour la suivante :
+
+```bash
+heatlog.py param set prix_t1 0.07221 --from 2027-04-01 --note "Tarif D 2027"
+heatlog.py param set prix_t2 <prix> --from 2027-04-01 --note "Tarif D 2027"
+```
 
 Classement de chaque échantillon : `hp_aux` (TP + éléments), `aux`, `hp`, `fan` (ventilateur seul), `off`.
 
@@ -111,10 +165,69 @@ heatlog.py event filtre --note "MERV 11 neuf"     # le jour du changement
 Les `filtre_baseline_jours` jours suivants servent de référence ; ensuite `filtre_ratio` = puissance du jour / référence
 (et `filtre_ratio_dp` avec le SDP810). `sensor.heatlog_filtre_alerte` passe à `on` au-delà de `filtre_seuil`.
 
+## COP comparé au catalogue
+
+La courbe du fabricant (fiche SS-ASZ16 : ASZ160241L + ASPT29B14A + TXV, débit nominal, 70 °F intérieur,
+puissance totale du système, régime établi **sans dégivrage**) est intégrée en °F et convertie en °C.
+
+```bash
+heatlog.py catalogue          # la courbe en °C
+heatlog.py catalogue --t 5.9  # COP attendu à 5,9 °C
+```
+
+- `hourly.cop_cat` : COP du catalogue à la température extérieure de l'heure (rtl433, sinon Venstar),
+  interpolé linéairement et borné aux extrémités de la courbe.
+- `daily.cop_cat` : COP attendu sur les **mêmes heures que `cop_tp`** (thermopompe seule, sans appoint),
+  = Σ chaleur ÷ Σ (chaleur ÷ COP catalogue). Les heures où la thermopompe livre le plus comptent le plus.
+- `daily.cop_ratio` = `cop_tp` / `cop_cat` ; `daily.t_ext_hp` = température extérieure pondérée par la chaleur livrée.
+
+Un ratio autour de 0,8 à 0,9 est réaliste (dégivrage, cycles de démarrage, montage différent de la combinaison testée).
+Sous 0,7 de façon soutenue, vérifier d'abord le débit d'air : la chaleur calculée lui est proportionnelle.
+
+## Coûts (tarif D)
+
+Le tarif D n'a pas de prix selon l'heure : la 1re tranche couvre `seuil_t1_kwh` × nombre de jours de la période
+de facturation, **cumulés sur la période**. Avec les frais d'accès et les taxes, ce calcul redonne le total à ce jour
+de l'intégration Hydro-Québec (vérifié : 1 989 kWh sur 32 jours → 211,78 $).
+
+**Par jour** (`daily`, approximation : seuil de 40 kWh appliqué à la journée) :
+- `prix_moyen_kwh` = coût de l'énergie du jour ÷ kWh de la maison, taxes incluses ;
+- `cout_tp`, `cout_fournaise`, `cout_chauffeeau`, `cout_borne`, `cout_laveuse`, `cout_secheuse` = kWh × prix moyen ;
+  `cout_autres` pour le reste de la maison (`autres_kwh` = maison − charges mesurées). La somme redonne `cout_energie` ;
+- `cout_jour` = `cout_energie` + frais d'accès du jour ;
+- `cout_chauffage` = TP + fournaise au prix moyen ;
+- `cout_chauffage_marginal` = ce que la journée aurait coûté de moins sans chauffage. Plus élevé que le coût moyen
+  dès que la maison dépasse 40 kWh : chaque kWh de chauffage est alors payé au prix de la 2e tranche ;
+- `kwh_t2` = kWh au-delà de 40 kWh dans la journée.
+
+**Période de facturation** (calcul exact, seuil cumulé) : du dernier événement `facture` jusqu'à hier.
+L'événement est créé automatiquement à partir de `hq_jour_periode` ; sinon :
+
+```bash
+heatlog.py event facture --date 2026-10-31
+heatlog.py couts              # coûts des 14 derniers jours et bilan de la période
+heatlog.py couts --days 30
+```
+
+Le crédit hivernal n'est pas réparti entre les charges : Hydro-Québec le calcule sur toute la maison
+par rapport à une consommation de référence. Il est affiché tel que l'intégration le fournit.
+
 ## Entités publiées dans HA (chaque nuit)
 
-`sensor.heatlog_cop_systeme`, `_cop_tp`, `_chaleur_livree`, `_chauffage_elec`, `_ventilateur_w`, `_filtre_ratio`,
-`_filtre_alerte`, `_filtre_dp`. Ces états ne survivent pas à un redémarrage de HA (republiés au prochain `daily`).
+| Entité `sensor.heatlog_…` | Contenu |
+|---|---|
+| `cop_systeme` | COP système d'hier ; attribut `serie` : 60 derniers jours (`cop_systeme`, `cop_tp`, `cop_cat`, `cop_ratio`, `t_ext_hp`, `t_ext_mean`, `q_kwh`, `chauffage_kwh`, `blower_w_hp`, `filtre_ratio`) |
+| `cop_tp`, `cop_catalogue`, `cop_ratio` | COP thermopompe, COP attendu, ratio ; attribut `t_ext_hp` |
+| `chaleur_livree`, `chauffage_elec` | kWh thermiques et électriques du chauffage |
+| `ventilateur_w`, `filtre_ratio`, `filtre_alerte`, `filtre_dp` | suivi du filtre |
+| `cout_jour` | coût d'hier, taxes et frais d'accès inclus ; attributs : coût par charge, `cout_chauffage_marginal`, `kwh_t2`, `autres_kwh`, et `serie` (60 jours, clés courtes `tp`, `fournaise`, `chauffeeau`, `borne`, `laveuse`, `secheuse`, `autres`, `jour`, `kwh`, `prix`) |
+| `cout_chauffage`, `prix_moyen_kwh`, `maison_kwh` | coût du chauffage, prix moyen du kWh et consommation d'hier |
+| `cout_periode` | coût estimé de la période de facturation ; attributs : début, jours, kWh, 1re tranche disponible, coût par charge |
+| `cout_chauffage_periode` | coût du chauffage sur la période (prix moyen) |
+
+Ces états sont créés par l'API REST : ils ne survivent pas à un redémarrage de HA.
+Pour les republier aussitôt : `heatlog.py daily`. Les chartes du tableau de bord lisent les attributs `serie`
+(apexcharts-card, `data_generator`) : aucune dépendance à la rétention du recorder.
 
 ## Colonnes de `heatlog.py show`
 
@@ -130,6 +243,8 @@ Les `filtre_baseline_jours` jours suivants servent de référence ; ensuite `fil
 | `chaleur` | chaleur livrée à la maison, kWh thermiques = Σ ρ·cp × débit(mode) × (t_sortie − t_entrée − `dt_offset`) |
 | `COPsys` | `chaleur` / `élec` de la journée ; vide si les échantillons couvrent moins de 90 % de la journée |
 | `COPtp` | COP de la thermopompe (ventilateur inclus), calculé sur les heures complètes sans appoint ni dégivrage électrique |
+| `COPcat` | COP du catalogue attendu sur les mêmes heures |
+| `ratio` | `COPtp` / `COPcat` |
 | `t_ext` | température extérieure moyenne (rtl433 cour arrière), °C |
 | `DJ` | degrés-jours de chauffage, base `hdd_base` (18 °C), moyenne horaire |
 | `salon` | température moyenne du salon (rtl433), °C |
@@ -143,12 +258,28 @@ Les `filtre_baseline_jours` jours suivants servent de référence ; ensuite `fil
 
 Colonnes vides : donnée non disponible (avant les premiers échantillons air, pas d'événement filtre, couverture insuffisante).
 
+## Colonnes de `heatlog.py couts`
+
+| Colonne | Définition |
+|---|---|
+| `kWh` | consommation de la maison |
+| `>seuil` | kWh au-delà de 40 kWh dans la journée |
+| `$/kWh` | prix moyen du kWh, taxes incluses |
+| `jour` | coût de la journée, frais d'accès et taxes inclus |
+| `chauff`, `ch.marg` | coût du chauffage, moyen et marginal |
+| `TP`, `F`, `CE`, `borne`, `laveuse`, `sécheuse`, `autres` | coût par charge au prix moyen |
+
 ## Tables et vues
 
 - `air_samples` : chaque minute, t_in, t_out, p_tp, p_f, dp_filtre, dp_statique (bruts : tout est recalculable)
 - `params`, `events`
-- `hourly` : + `q_kwh` (chaleur), minutes par mode, ΔT thermopompe
-- `daily` : + `q_kwh`, `q_hp_kwh`, `q_aux_kwh`, `cop_systeme`, `cop_tp` (ventilateur inclus), `blower_w_hp`, `filtre_ratio`, `air_coverage`
-- vues `daily_v`, `monthly`, `monthly_mode`, `cop_par_heure` (COP horaire vs température extérieure)
+- `hourly` : énergie par charge et de la maison, températures, `q_kwh` (chaleur), minutes par mode, ΔT thermopompe, `cop_cat`
+- `daily` : agrégats du jour, `q_kwh`, `q_hp_kwh`, `q_aux_kwh`, `cop_systeme`, `cop_tp` (ventilateur inclus),
+  `cop_cat`, `cop_ratio`, `t_ext_hp`, `blower_w_hp`, `filtre_ratio`, `air_coverage`, colonnes de coûts (`cout_*`, `prix_moyen_kwh`, `kwh_t2`)
+- `runtimes` : durées de fonctionnement quotidiennes du Venstar
+- vues `daily_v`, `monthly` (dont `cop_tp_moy`, `cop_ratio_moy`), `monthly_mode`,
+  `cop_par_heure` (COP horaire, COP catalogue et ratio vs température extérieure)
+
+Événements (`event`) : `filtre` (filtre changé), `facture` (début d'une période de facturation), ou tout autre texte.
 
 `cop_systeme` n'est calculé que si les échantillons couvrent plus de 90 % de la journée (`air_coverage`).
