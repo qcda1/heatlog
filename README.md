@@ -36,7 +36,12 @@ Cron (`crontab -e`) :
 ```
 * * * * *  cd ~/heatlog && .venv/bin/python heatlog.py poll  >> poll.log  2>&1
 30 0 * * * cd ~/heatlog && .venv/bin/python heatlog.py daily >> daily.log 2>&1
+*/10 * * * * cd ~/heatlog && .venv/bin/python heatlog.py publish --if-missing >> poll.log 2>&1
 ```
+
+La 3e ligne republie les entités `sensor.heatlog_*` si elles ont disparu de HA (redémarrage) :
+`publish` renvoie la dernière journée calculée, sans recalcul ; `--if-missing` ne fait rien si
+`sensor.heatlog_cop_systeme` existe, et attend le passage suivant si HA est injoignable.
 
 Toutes les sorties de cron vont dans `poll.log` / `daily.log` au même format que `heatlog.log`
 (avertissements et erreurs seulement ; le détail est dans `heatlog.log`).
@@ -226,7 +231,7 @@ par rapport à une consommation de référence. Il est affiché tel que l'intég
 | `cout_chauffage_periode` | coût du chauffage sur la période (prix moyen) |
 
 Ces états sont créés par l'API REST : ils ne survivent pas à un redémarrage de HA.
-Pour les republier aussitôt : `heatlog.py daily`. Les chartes du tableau de bord lisent les attributs `serie`
+Pour les republier aussitôt : `heatlog.py publish` (automatique aux 10 min avec `--if-missing`, voir Cron). Les chartes du tableau de bord lisent les attributs `serie`
 (apexcharts-card, `data_generator`) : aucune dépendance à la rétention du recorder.
 
 ## Colonnes de `heatlog.py show`

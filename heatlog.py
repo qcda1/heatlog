@@ -15,6 +15,8 @@ Sous-commandes :
   show [--days N]              dernières journées
   catalogue [--t T]            courbe COP du fabricant (°C) ; COP attendu à T °C
   couts [--days N]             coûts par jour et période de facturation en cours
+  publish [--if-missing]       republie dans HA la dernière journée calculée (sans recalcul) ;
+                               --if-missing : seulement si les entités ont disparu (redémarrage de HA)
 """
 import argparse
 import configparser
@@ -1127,6 +1129,24 @@ def cmd_show(cfg, con, args):
         print(" ".join(f"{'' if x is None else (round(x, 2) if isinstance(x, float) else x):>9}" for x in tuple(r)))
 
 
+def cmd_publish(cfg, con, args):
+    if args.if_missing:
+        st = ha_state(cfg, "sensor.heatlog_cop_systeme")
+        if st is not None:
+            log.debug("Entités heatlog présentes dans HA : rien à republier")
+            return
+        if HA_ERRORS and "404" not in HA_ERRORS[-1][1]:
+            log.warning("HA injoignable, republication remise : %s", HA_ERRORS[-1][1])
+            return
+    row = con.execute("SELECT * FROM daily WHERE date < ? ORDER BY date DESC LIMIT 1",
+                      (datetime.now(cfg.tz).date().isoformat(),)).fetchone()
+    if not row:
+        log.warning("Aucune journée calculée à publier")
+        return
+    publish(cfg, con, dict(row))
+    log.info("Entités heatlog republiées (journée %s)", row["date"])
+
+
 def cmd_couts(cfg, con, args):
     rows = con.execute(
         """SELECT date, maison_kwh, kwh_t2, prix_moyen_kwh, cout_jour, cout_chauffage, cout_chauffage_marginal,
@@ -1212,6 +1232,8 @@ def main():
     pe.add_argument("--note")
     pw = sp.add_parser("show")
     pw.add_argument("--days", type=int, default=14)
+    pu = sp.add_parser("publish")
+    pu.add_argument("--if-missing", action="store_true")
     pk = sp.add_parser("couts")
     pk.add_argument("--days", type=int, default=14)
     pc = sp.add_parser("catalogue")
@@ -1226,7 +1248,7 @@ def main():
         "set": lambda: cmd_set(cfg, con, args), "param": lambda: cmd_param(cfg, con, args),
         "event": lambda: cmd_event(cfg, con, args), "show": lambda: cmd_show(cfg, con, args),
         "diag": lambda: cmd_diag(cfg, con), "catalogue": lambda: cmd_catalogue(cfg, con, args),
-        "couts": lambda: cmd_couts(cfg, con, args)}
+        "couts": lambda: cmd_couts(cfg, con, args), "publish": lambda: cmd_publish(cfg, con, args)}
     try:
         con = db_connect(cfg)
         init_db(con)
