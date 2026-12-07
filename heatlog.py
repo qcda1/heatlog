@@ -63,6 +63,7 @@ DEFAULT_PARAMS = {
     "seuil_t1_kwh": (40.0, "Tarif D, kWh par jour au prix de la 1re tranche (cumulés sur la période de facturation)"),
     "frais_acces_jour": (0.46154, "Tarif D, frais d'accès au réseau ($/jour)"),
     "taxes": (0.14975, "Taxes (TPS 5 % + TVQ 9,975 %)"),
+    "max_kwh_h": (50.0, "Variation horaire maximale plausible d'un compteur (kWh) ; au-delà, l'heure est ignorée"),
 }
 
 # Valeurs datées insérées à l'init (INSERT OR IGNORE) : grilles du tarif D au 1er avril
@@ -635,11 +636,17 @@ def build_hourly(cfg, con, d0, d1):
             hours[ts] = {"ts": ts, "date": datetime.fromtimestamp(ts, cfg.tz).date().isoformat()}
         return hours[ts]
 
+    max_h = Params(con).at(d1)["max_kwh_h"] or 50.0
     for col, kn, kp in METERS:
         for k, sign in ((kn, 1), (kp, -1)):
             sid = e.get(k)
             for s in stats.get(sid, []) if sid else []:
                 if s.get("change") is None:
+                    continue
+                if abs(s["change"]) > max_h:
+                    # saut du compteur (remise à zéro ou valeur aberrante) : l'heure est ignorée
+                    log.warning("%s : variation aberrante de %.1f kWh à %s, heure ignorée", sid, s["change"],
+                                datetime.fromtimestamp(_stat_ts(s["start"]), cfg.tz).strftime("%Y-%m-%d %H:%M"))
                     continue
                 h = row(_stat_ts(s["start"]))
                 h[col] = (h.get(col) or 0.0) + sign * s["change"]
