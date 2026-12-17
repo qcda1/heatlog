@@ -995,7 +995,17 @@ def cmd_daily(cfg, con, args):
         d0 = date.fromisoformat(args.from_)
         d1 = date.fromisoformat(args.to) if args.to else today - timedelta(days=1)
     else:
-        d0 = d1 = today - timedelta(days=1)
+        # hier, plus rattrapage des 7 derniers jours absents ou incomplets (nuit manquée, HA injoignable...)
+        d1 = today - timedelta(days=1)
+        d0 = d1
+        for i in range(7, 0, -1):
+            d = today - timedelta(days=i)
+            r = con.execute("SELECT hours FROM daily WHERE date = ?", (d.isoformat(),)).fetchone()
+            if not r or (r["hours"] or 0) < 20:
+                d0 = d
+                break
+        if d0 < d1:
+            log.info("Rattrapage depuis le %s", d0.isoformat())
     try:
         update_runtimes(cfg, con)
     except Exception as ex:
