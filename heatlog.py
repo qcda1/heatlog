@@ -900,6 +900,20 @@ def couts_periode(cfg, con, d):
         k = sum(r[f"{c}_kwh"] or 0.0 for r in rows)
         out[f"{c}_kwh"], out[f"cout_{c}"] = _r(k, 1), _r(k * pm)
     out["cout_chauffage"] = _r((out["tp_kwh"] + out["fournaise_kwh"]) * pm)
+    tx = 1 + p["taxes"]
+    out["kwh_au_dela_seuil"] = _r(m - p["seuil_t1_kwh"] * jours, 1)   # négatif = marge restante en 1re tranche
+    out["prix_marginal_kwh"] = _r((p["prix_t2"] if m > p["seuil_t1_kwh"] * jours else p["prix_t1"]) * tx, 4)
+    # série cumulative jour par jour depuis le début de la période (seuil cumulé, comme sur la facture)
+    serie, cum = [], 0.0
+    for r in rows:
+        cum += r["maison_kwh"]
+        j = (date.fromisoformat(r["date"]) - d0).days + 1
+        seuil = p["seuil_t1_kwh"] * j
+        serie.append({"date": r["date"], "kwh": _r(cum, 1), "seuil": _r(seuil, 0),
+                      "t1": _r(min(cum, seuil) * p["prix_t1"] * tx),
+                      "t2": _r(max(0.0, cum - seuil) * p["prix_t2"] * tx),
+                      "acces": _r(j * p["frais_acces_jour"] * tx)})
+    out["serie"] = serie
     out["cout_chauffage_marginal"] = _r(ce - cout_energie(p, max(0.0, m - out["tp_kwh"] - out["fournaise_kwh"]), jours))
     return out
 
@@ -963,6 +977,8 @@ def publish(cfg, con, rec):
         items += [
             ("cout_periode", per["cout_total"], "CAD", "Coût période de facturation (estimé)"),
             ("cout_chauffage_periode", per["cout_chauffage"], "CAD", "Coût chauffage, période"),
+            ("kwh_au_dela_seuil", per["kwh_au_dela_seuil"], "kWh", "kWh au-delà du seuil cumulé, période"),
+            ("prix_marginal_kwh", per["prix_marginal_kwh"], "CAD/kWh", "Prix d'un kWh de plus (taxes incl.)"),
         ]
     for key, val, unit, name in items:
         a = dict(attrs, friendly_name=f"Heatlog {name}")
