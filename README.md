@@ -71,11 +71,13 @@ Clés de `[entities]` (les compteurs d'énergie absents sont ignorés) :
 |---|---|
 | `tp_neg`, `tp_pos`, `fournaise_neg`, `fournaise_pos` | énergie thermopompe et fournaise (jsy10) |
 | `chauffeeau_neg`, `chauffeeau_pos`, `borne_neg`, `borne_pos` | énergie chauffe-eau et borne (2e JSY) |
-| `laveuse_neg`, `laveuse_pos`, `secheuse_neg`, `secheuse_pos` | énergie laveuse et sécheuse (3e JSY, à venir) |
+| `secheuse_neg`, `secheuse_pos`, `cuisiniere_neg`, `cuisiniere_pos` | énergie sécheuse et cuisinière (jsy12) |
 | `maison` | énergie de toute la maison (kWh, avec statistiques long terme) : base du calcul des coûts |
 | `t_ext`, `t_salon` | températures rtl433 |
 | `venstar_climate`, `venstar_outdoor`, `venstar_stage` | thermostat via HA (`[venstar] source = ha`) |
 | `t_entree`, `t_sortie`, `p_tp`, `p_fournaise`, `dp_filtre`, `dp_statique` | échantillons air (`poll`) |
+| `p_borne`, `e_borne` | puissance et compteur d'énergie de la pince de la borne (jsy11) : sessions de recharge (`poll`) |
+| `e_borne_technove`, `borne_etat` | facultatifs : compteur et état de la borne TechnoVE, pour comparaison |
 | `hq_jour_periode` | `sensor.maison_hydro_quebec_maison_jour_periode_facturation` : début de la période de facturation |
 
 Pour chaque compteur JSY, `*_neg` est compté en positif et `*_pos` en négatif (pinces inversées).
@@ -197,7 +199,7 @@ de l'intégration Hydro-Québec (vérifié : 1 989 kWh sur 32 jours → 211,78 $
 
 **Par jour** (`daily`, approximation : seuil de 40 kWh appliqué à la journée) :
 - `prix_moyen_kwh` = coût de l'énergie du jour ÷ kWh de la maison, taxes incluses ;
-- `cout_tp`, `cout_fournaise`, `cout_chauffeeau`, `cout_borne`, `cout_laveuse`, `cout_secheuse` = kWh × prix moyen ;
+- `cout_tp`, `cout_fournaise`, `cout_chauffeeau`, `cout_borne`, `cout_secheuse`, `cout_cuisiniere` = kWh × prix moyen ;
   `cout_autres` pour le reste de la maison (`autres_kwh` = maison − charges mesurées). La somme redonne `cout_energie` ;
 - `cout_jour` = `cout_energie` + frais d'accès du jour ;
 - `cout_chauffage` = TP + fournaise au prix moyen ;
@@ -217,6 +219,29 @@ heatlog.py couts --days 30
 Le crédit hivernal n'est pas réparti entre les charges : Hydro-Québec le calcule sur toute la maison
 par rapport à une consommation de référence. Il est affiché tel que l'intégration le fournit.
 
+## Sessions de recharge de la borne
+
+`poll` enregistre chaque minute la puissance et le compteur de la pince de la borne (`borne_samples`).
+`daily` découpe ensuite les sessions : une session commence quand la puissance dépasse `borne_on_w` (1 000 W)
+et se termine après une pause de plus de `borne_pause_min` (20 min). Une recharge de nuit qui passe minuit
+reste une seule session, datée du jour de son début ; une session encore en cours est traitée la nuit suivante.
+
+Par session (`borne_sessions`) :
+- `kwh` = différence du compteur de la pince (sinon, intégration de la puissance) ; `kwh_technove` = même calcul
+  avec le compteur de la borne, pour comparer (pertes de câblage, précision) ;
+- `prix_marginal_kwh`, `cout_marginal` : coût réel de la recharge. Tant que le seuil cumulé de la période de
+  facturation est dépassé, chaque kWh de plus est payé au prix de la 2e tranche, taxes incluses ;
+- `prix_moyen_kwh`, `cout_moyen` : au prix moyen de la journée (comparable à `cout_borne` des coûts par jour) ;
+- `kwh_plages_pointe` : kWh pris de 6 h à 9 h et de 16 h à 20 h, les plages des événements du crédit hivernal.
+  Le crédit lui-même n'est pas réparti : ces kWh servent à juger l'effet des heures de recharge.
+
+```bash
+heatlog.py borne                       # 30 dernières sessions de l'année et bilan annuel
+heatlog.py borne --annee 2027 --n 100
+heatlog.py borne --annee 2027 --csv ~/recharges_2027.csv   # pour le chiffrier
+heatlog.py borne --recalc 2027-01-01   # recalcule les sessions (après un changement de paramètre)
+```
+
 ## Entités publiées dans HA (chaque nuit)
 
 | Entité `sensor.heatlog_…` | Contenu |
@@ -225,10 +250,12 @@ par rapport à une consommation de référence. Il est affiché tel que l'intég
 | `cop_tp`, `cop_catalogue`, `cop_ratio` | COP thermopompe, COP attendu, ratio ; attribut `t_ext_hp` |
 | `chaleur_livree`, `chauffage_elec` | kWh thermiques et électriques du chauffage |
 | `ventilateur_w`, `filtre_ratio`, `filtre_alerte`, `filtre_dp` | suivi du filtre |
-| `cout_jour` | coût d'hier, taxes et frais d'accès inclus ; attributs : coût par charge, `cout_chauffage_marginal`, `kwh_t2`, `autres_kwh`, et `serie` (60 jours, clés courtes `tp`, `fournaise`, `chauffeeau`, `borne`, `laveuse`, `secheuse`, `autres`, `jour`, `kwh`, `prix`) |
+| `cout_jour` | coût d'hier, taxes et frais d'accès inclus ; attributs : coût par charge, `cout_chauffage_marginal`, `kwh_t2`, `autres_kwh`, et `serie` (60 jours, clés courtes `tp`, `fournaise`, `chauffeeau`, `borne`, `secheuse`, `cuisiniere`, `autres`, `jour`, `kwh`, `prix`) |
 | `cout_chauffage`, `prix_moyen_kwh`, `maison_kwh` | coût du chauffage, prix moyen du kWh et consommation d'hier |
 | `cout_periode` | coût estimé de la période de facturation ; attributs : début, jours, kWh, 1re tranche disponible, coût par charge |
 | `cout_chauffage_periode` | coût du chauffage sur la période (prix moyen) |
+| `borne_derniere_recharge` | coût (prix marginal) de la dernière session ; attributs : début, fin, durée, kWh, kWh TechnoVE, puissance max, kWh en plages de pointe, prix, coût moyen |
+| `borne_cout_annee` | coût des recharges de l'année ; attributs : sessions, kWh, coût moyen, prix du kWh, et `serie` (60 jours : `date`, `kwh`, `cout`) |
 
 Ces états sont créés par l'API REST : ils ne survivent pas à un redémarrage de HA.
 Pour les republier aussitôt : `heatlog.py publish` (automatique aux 10 min avec `--if-missing`, voir Cron). Les chartes du tableau de bord lisent les attributs `serie`
@@ -272,7 +299,7 @@ Colonnes vides : donnée non disponible (avant les premiers échantillons air, p
 | `$/kWh` | prix moyen du kWh, taxes incluses |
 | `jour` | coût de la journée, frais d'accès et taxes inclus |
 | `chauff`, `ch.marg` | coût du chauffage, moyen et marginal |
-| `TP`, `F`, `CE`, `borne`, `laveuse`, `sécheuse`, `autres` | coût par charge au prix moyen |
+| `TP`, `F`, `CE`, `borne`, `cuisinière`, `sécheuse`, `autres` | coût par charge au prix moyen |
 
 ## Tables et vues
 
@@ -282,6 +309,7 @@ Colonnes vides : donnée non disponible (avant les premiers échantillons air, p
 - `daily` : agrégats du jour, `q_kwh`, `q_hp_kwh`, `q_aux_kwh`, `cop_systeme`, `cop_tp` (ventilateur inclus),
   `cop_cat`, `cop_ratio`, `t_ext_hp`, `blower_w_hp`, `filtre_ratio`, `air_coverage`, colonnes de coûts (`cout_*`, `prix_moyen_kwh`, `kwh_t2`)
 - `runtimes` : durées de fonctionnement quotidiennes du Venstar
+- `borne_samples` : chaque minute, puissance et compteurs de la borne ; `borne_sessions` : une ligne par recharge
 - vues `daily_v`, `monthly` (dont `cop_tp_moy`, `cop_ratio_moy`), `monthly_mode`,
   `cop_par_heure` (COP horaire, COP catalogue et ratio vs température extérieure)
 

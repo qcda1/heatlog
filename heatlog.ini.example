@@ -51,8 +51,16 @@ dp_statique =
 # Notion de coûts avec Hydro-Québec
 maison = sensor.home_energy_meter_electric_consumption_kwh
 hq_jour_periode = sensor.maison_hydro_quebec_maison_jour_periode_facturation
-laveuse_neg = 
-secheuse_neg =
+secheuse_neg = sensor.secheuse_energy_negative
+secheuse_pos = sensor.secheuse_energy_positive
+cuisiniere_neg = sensor.cuisiniere_energy_negative
+cuisiniere_pos = sensor.cuisiniere_energy_positive
+# sessions de recharge (échantillonnées chaque minute par « poll »)
+p_borne = sensor.borne_power_signed
+e_borne = sensor.borne_energy_negative
+# optionnels : compteur et état de la borne TechnoVE (comparaison et contexte)
+e_borne_technove = sensor.bornemaison_consommation_totale_denergie
+borne_etat = sensor.bornemaison_etat
 
 [mode]
 # en dessous de ce seuil de kWh thermopompe, la journée est classée « fournaise »

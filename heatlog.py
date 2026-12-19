@@ -64,6 +64,8 @@ DEFAULT_PARAMS = {
     "frais_acces_jour": (0.46154, "Tarif D, frais d'accès au réseau ($/jour)"),
     "taxes": (0.14975, "Taxes (TPS 5 % + TVQ 9,975 %)"),
     "max_kwh_h": (50.0, "Variation horaire maximale plausible d'un compteur (kWh) ; au-delà, l'heure est ignorée"),
+    "borne_on_w": (1000.0, "Puissance de la borne au-delà de laquelle une recharge est en cours (W)"),
+    "borne_pause_min": (20.0, "Pause maximale à l'intérieur d'une même session de recharge (min)"),
 }
 
 # Valeurs datées insérées à l'init (INSERT OR IGNORE) : grilles du tarif D au 1er avril
@@ -178,10 +180,33 @@ DAILY_V2 = {
 # colonnes ajoutées en v3 : comparaison au catalogue du fabricant
 HOURLY_V3 = {"cop_cat": "REAL"}
 DAILY_V3 = {"cop_cat": "REAL", "cop_ratio": "REAL", "t_ext_hp": "REAL"}
+# v5 : sessions de recharge de la borne
+SCHEMA_V5 = """
+CREATE TABLE IF NOT EXISTS borne_samples(
+  ts INTEGER PRIMARY KEY,            -- epoch UTC
+  p_w REAL,                          -- puissance (W, valeur absolue, pince jsy11)
+  e_kwh REAL,                        -- compteur d'énergie de la pince (kWh)
+  e_technove_kwh REAL,               -- compteur de la borne TechnoVE (optionnel)
+  etat TEXT                          -- état de la borne TechnoVE (optionnel)
+);
+CREATE TABLE IF NOT EXISTS borne_sessions(
+  debut INTEGER PRIMARY KEY,         -- epoch UTC du premier échantillon en recharge
+  fin INTEGER,                       -- epoch UTC du dernier échantillon en recharge
+  date TEXT NOT NULL,                -- journée locale du début
+  duree_min REAL, kwh REAL, kwh_technove REAL, p_max_w REAL, p_moy_w REAL,
+  kwh_plages_pointe REAL,            -- kWh pris de 6 h à 9 h et de 16 h à 20 h (plages du défi hivernal)
+  prix_marginal_kwh REAL, cout_marginal REAL,   -- coût réel : kWh × prix du kWh de plus (taxes incl.)
+  prix_moyen_kwh REAL, cout_moyen REAL,         -- au prix moyen de la journée
+  note TEXT
+);
+CREATE INDEX IF NOT EXISTS borne_sessions_date ON borne_sessions(date);
+"""
+PLAGES_POINTE = ((6, 9), (16, 20))
+
 # v4 : coûts
-HOURLY_V4 = {"maison_kwh": "REAL", "laveuse_kwh": "REAL", "secheuse_kwh": "REAL"}
-CHARGES = ("tp", "fournaise", "chauffeeau", "borne", "laveuse", "secheuse")
-DAILY_V4 = {"maison_kwh": "REAL", "laveuse_kwh": "REAL", "secheuse_kwh": "REAL", "autres_kwh": "REAL",
+HOURLY_V4 = {"maison_kwh": "REAL", "cuisiniere_kwh": "REAL", "secheuse_kwh": "REAL"}
+CHARGES = ("tp", "fournaise", "chauffeeau", "borne", "cuisiniere", "secheuse")
+DAILY_V4 = {"maison_kwh": "REAL", "cuisiniere_kwh": "REAL", "secheuse_kwh": "REAL", "autres_kwh": "REAL",
             "kwh_t2": "REAL", "prix_moyen_kwh": "REAL", "cout_energie": "REAL", "cout_jour": "REAL",
             "cout_chauffage": "REAL", "cout_chauffage_marginal": "REAL", "cout_autres": "REAL",
             **{f"cout_{c}": "REAL" for c in CHARGES}}
@@ -249,7 +274,7 @@ METERS = [
     ("fournaise_kwh", "fournaise_neg", "fournaise_pos"),
     ("chauffeeau_kwh", "chauffeeau_neg", "chauffeeau_pos"),
     ("borne_kwh", "borne_neg", "borne_pos"),
-    ("laveuse_kwh", "laveuse_neg", "laveuse_pos"),
+    ("cuisiniere_kwh", "cuisiniere_neg", "cuisiniere_pos"),
     ("secheuse_kwh", "secheuse_neg", "secheuse_pos"),
     ("maison_kwh", "maison", "maison_neg"),   # compteur de la maison : énergie positive
 ]
@@ -306,6 +331,7 @@ def init_db(con):
     ensure_columns(con, "daily", DAILY_V3)
     ensure_columns(con, "hourly", HOURLY_V4)
     ensure_columns(con, "daily", DAILY_V4)
+    con.executescript(SCHEMA_V5)
     con.executescript(VIEWS)
     for name, (val, note) in DEFAULT_PARAMS.items():
         con.execute("INSERT OR IGNORE INTO params (name, valid_from, value, note) VALUES (?, '2000-01-01', ?, ?)",
@@ -502,6 +528,13 @@ def cmd_poll(cfg, con):
                     len(missing), len(expected), ", ".join(missing) or "aucune",
                     " | ".join(f"{eid} → {c}" for eid, c in HA_ERRORS[:4])
                     if len(causes) > 1 else f"{len(HA_ERRORS)} × {causes[0]}")
+    if e.get("p_borne") or e.get("e_borne"):
+        pb, eb = ha_value(cfg, e.get("p_borne")), ha_value(cfg, e.get("e_borne"))
+        et = ha_value(cfg, e.get("e_borne_technove"))
+        st = ha_state(cfg, e.get("borne_etat")) if e.get("borne_etat") else None
+        if pb is not None or eb is not None:
+            con.execute("INSERT OR REPLACE INTO borne_samples (ts, p_w, e_kwh, e_technove_kwh, etat) VALUES (?,?,?,?,?)",
+                        (ts, None if pb is None else abs(pb), eb, et, st.get("state") if st else None))
     if any(v is not None for v in vals.values()):
         ab = lambda x: None if x is None else abs(x)
         con.execute(
@@ -754,7 +787,7 @@ def build_daily(cfg, con, d):
 
     tp, fo = tot("tp_kwh"), tot("fournaise_kwh")
     kwh = {"tp": tp, "fournaise": fo, "chauffeeau": tot("chauffeeau_kwh"), "borne": tot("borne_kwh"),
-           "laveuse": tot("laveuse_kwh"), "secheuse": tot("secheuse_kwh"), "maison": tot("maison_kwh")}
+           "cuisiniere": tot("cuisiniere_kwh"), "secheuse": tot("secheuse_kwh"), "maison": tot("maison_kwh")}
     chauffage = round((tp or 0) + (fo or 0), 3)
     t_ext = agg("t_ext", "t_ext_min", "t_ext_max")
     t_sal = agg("t_salon", "t_salon_min", "t_salon_max")
@@ -842,8 +875,8 @@ def build_daily(cfg, con, d):
         "blower_w_hp": _r(blower_hp, 1), "blower_w_fan": _r(blower_fan, 1),
         "dp_filtre_hp": _r(dp_f, 1), "dp_statique_hp": _r(dp_s, 1),
         "filtre_ratio": fr, "filtre_ratio_dp": frdp, "air_coverage": _r(coverage, 3),
-        "maison_kwh": kwh["maison"], "laveuse_kwh": kwh["laveuse"], "secheuse_kwh": kwh["secheuse"],
-        **{k: None for k in DAILY_V4 if k not in ("maison_kwh", "laveuse_kwh", "secheuse_kwh")},
+        "maison_kwh": kwh["maison"], "cuisiniere_kwh": kwh["cuisiniere"], "secheuse_kwh": kwh["secheuse"],
+        **{k: None for k in DAILY_V4 if k not in ("maison_kwh", "cuisiniere_kwh", "secheuse_kwh")},
     }
     rec.update(couts_jour(p, kwh))
     cols = list(rec)
@@ -857,6 +890,102 @@ def build_daily(cfg, con, d):
           f"ext {t_ext[0]} °C, ventilateur {rec['blower_w_hp']} W, filtre {fr}, "
           f"maison {kwh['maison']} kWh, coût {rec['cout_jour']} $ (chauffage {rec['cout_chauffage']} $)")
     return rec
+
+def build_borne_sessions(cfg, con, d0, d1):
+    """Détecte les sessions de recharge dans borne_samples (de la veille de d0 jusqu'à la fin de d1),
+    calcule leur énergie (compteur de la pince, sinon intégration de la puissance) et leur coût.
+    Une session encore en cours (dernier échantillon en recharge trop récent) est laissée pour plus tard."""
+    start, _ = day_bounds(cfg, d0 - timedelta(days=1))
+    _, end = day_bounds(cfg, d1 + timedelta(days=1))   # une recharge de nuit déborde après minuit
+    rows = [dict(r) for r in con.execute("SELECT * FROM borne_samples WHERE ts >= ? AND ts < ? ORDER BY ts",
+                                         (int(start.timestamp()), int(end.timestamp())))]
+    if not rows:
+        return 0
+    p = Params(con).at(d1)
+    on_w, pause = p["borne_on_w"] or 1000.0, (p["borne_pause_min"] or 20.0) * 60
+    now = int(datetime.now(timezone.utc).timestamp())
+    sessions, cur = [], None
+    for i, r in enumerate(rows):
+        if (r["p_w"] or 0.0) >= on_w:
+            if cur and r["ts"] - cur["last"] > pause:
+                sessions.append(cur)
+                cur = None
+            if not cur:
+                cur = {"first_i": i, "first": r["ts"], "last": r["ts"], "last_i": i}
+            cur["last"], cur["last_i"] = r["ts"], i
+    if cur:
+        sessions.append(cur)
+    n = 0
+    for sx in sessions:
+        if datetime.fromtimestamp(sx["first"], cfg.tz).date() > d1:
+            continue                                   # commencée après la période traitée
+        if now - sx["last"] < pause:
+            log.info("Session de recharge en cours depuis %s : calcul remis",
+                     datetime.fromtimestamp(sx["first"], cfg.tz).isoformat(timespec="minutes"))
+            continue
+        i0, i1 = sx["first_i"], sx["last_i"]
+        before = rows[i0 - 1] if i0 > 0 else rows[i0]
+        after = rows[i1 + 1] if i1 + 1 < len(rows) else rows[i1]
+        kwh = None
+        if before["e_kwh"] is not None and after["e_kwh"] is not None and after["e_kwh"] >= before["e_kwh"]:
+            kwh = after["e_kwh"] - before["e_kwh"]
+        kwh_tv = None
+        if before["e_technove_kwh"] is not None and after["e_technove_kwh"] is not None:
+            kwh_tv = after["e_technove_kwh"] - before["e_technove_kwh"]
+        integ, pointe, pw = 0.0, 0.0, []
+        for j in range(max(i0 - 1, 0), i1 + 1):
+            a, b = rows[j], rows[j + 1] if j + 1 < len(rows) else rows[j]
+            dt = min(b["ts"] - a["ts"], pause) / 3600
+            w = a["p_w"] or 0.0
+            integ += w * dt / 1000
+            if w >= on_w:
+                pw.append(w)
+            h = datetime.fromtimestamp(a["ts"], cfg.tz).hour
+            if any(h0 <= h < h1 for h0, h1 in PLAGES_POINTE):
+                pointe += w * dt / 1000
+        if kwh is None:
+            kwh = integ
+        elif integ > 0:
+            pointe *= kwh / integ          # répartit l'énergie mesurée au compteur selon le profil de puissance
+        d = datetime.fromtimestamp(sx["first"], cfg.tz).date()
+        con.execute(
+            """INSERT INTO borne_sessions (debut, fin, date, duree_min, kwh, kwh_technove, p_max_w, p_moy_w, kwh_plages_pointe)
+               VALUES (?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(debut) DO UPDATE SET fin=excluded.fin, date=excluded.date, duree_min=excluded.duree_min,
+                 kwh=excluded.kwh, kwh_technove=excluded.kwh_technove, p_max_w=excluded.p_max_w,
+                 p_moy_w=excluded.p_moy_w, kwh_plages_pointe=excluded.kwh_plages_pointe""",
+            (sx["first"], sx["last"], d.isoformat(), _r((sx["last"] - sx["first"]) / 60 + 1, 1), _r(kwh, 3),
+             _r(kwh_tv, 3), _r(max(pw), 0) if pw else None, _r(sum(pw) / len(pw), 0) if pw else None, _r(pointe, 3)))
+        n += 1
+    con.commit()
+    return n
+
+
+def cout_borne_sessions(cfg, con, d0, d1):
+    """Coût des sessions commencées entre d0 et d1 : prix marginal de la période de facturation
+    (2e tranche dès que le seuil cumulé est dépassé) et prix moyen de la journée, taxes incluses."""
+    for r in con.execute("SELECT debut, date, kwh FROM borne_sessions WHERE date >= ? AND date <= ?",
+                         (d0.isoformat(), d1.isoformat())).fetchall():
+        d = date.fromisoformat(r["date"])
+        p = Params(con).at(d)
+        per = couts_periode(cfg, con, d)
+        pm = per["prix_marginal_kwh"] if per else p["prix_t2"] * (1 + p["taxes"])
+        jr = con.execute("SELECT prix_moyen_kwh FROM daily WHERE date = ?", (r["date"],)).fetchone()
+        pmoy = jr["prix_moyen_kwh"] if jr and jr["prix_moyen_kwh"] else None
+        con.execute("""UPDATE borne_sessions SET prix_marginal_kwh = ?, cout_marginal = ?,
+                       prix_moyen_kwh = ?, cout_moyen = ? WHERE debut = ?""",
+                    (_r(pm, 4), _r((r["kwh"] or 0) * pm), pmoy, _r((r["kwh"] or 0) * pmoy) if pmoy else None, r["debut"]))
+    con.commit()
+
+
+def borne_annee(con, annee):
+    r = con.execute("""SELECT COUNT(*) n, SUM(kwh) kwh, SUM(cout_marginal) cm, SUM(cout_moyen) cmoy,
+                              SUM(kwh_plages_pointe) kp FROM borne_sessions WHERE substr(date, 1, 4) = ?""",
+                    (str(annee),)).fetchone()
+    return {"annee": annee, "sessions": r["n"], "kwh": _r(r["kwh"] or 0, 1), "cout_marginal": _r(r["cm"] or 0),
+            "cout_moyen": _r(r["cmoy"] or 0), "kwh_plages_pointe": _r(r["kp"] or 0, 1),
+            "prix_kwh": _r((r["cm"] or 0) / r["kwh"], 4) if r["kwh"] else None}
+
 
 def debut_periode(cfg, con, d):
     """Début de la période de facturation contenant d : dernier événement « facture ».
@@ -919,7 +1048,7 @@ def couts_periode(cfg, con, d):
 
 
 SERIE_COUTS = {"cout_tp": "tp", "cout_fournaise": "fournaise", "cout_chauffeeau": "chauffeeau",
-               "cout_borne": "borne", "cout_laveuse": "laveuse", "cout_secheuse": "secheuse",
+               "cout_borne": "borne", "cout_cuisiniere": "cuisiniere", "cout_secheuse": "secheuse",
                "cout_autres": "autres", "cout_jour": "jour", "maison_kwh": "kwh", "prix_moyen_kwh": "prix"}
 
 
@@ -980,8 +1109,23 @@ def publish(cfg, con, rec):
             ("kwh_au_dela_seuil", per["kwh_au_dela_seuil"], "kWh", "kWh au-delà du seuil cumulé, période"),
             ("prix_marginal_kwh", per["prix_marginal_kwh"], "CAD/kWh", "Prix d'un kWh de plus (taxes incl.)"),
         ]
+    last = con.execute("SELECT * FROM borne_sessions WHERE cout_marginal IS NOT NULL ORDER BY debut DESC LIMIT 1").fetchone()
+    if last:
+        an = borne_annee(con, date.fromisoformat(rec["date"]).year)
+        items += [("borne_derniere_recharge", last["cout_marginal"], "CAD", "Coût dernière recharge"),
+                  ("borne_cout_annee", an["cout_marginal"], "CAD", f"Coût recharges {an['annee']}")]
     for key, val, unit, name in items:
         a = dict(attrs, friendly_name=f"Heatlog {name}")
+        if key == "borne_derniere_recharge":
+            a.update({k: last[k] for k in ("date", "duree_min", "kwh", "kwh_technove", "p_max_w",
+                                            "kwh_plages_pointe", "prix_marginal_kwh", "cout_moyen")})
+            a["debut"] = datetime.fromtimestamp(last["debut"], cfg.tz).isoformat(timespec="minutes")
+            a["fin"] = datetime.fromtimestamp(last["fin"], cfg.tz).isoformat(timespec="minutes")
+        if key == "borne_cout_annee":
+            a.update(an)
+            a["serie"] = [{"date": r["date"], "kwh": r["kwh"], "cout": r["cout_marginal"]} for r in con.execute(
+                "SELECT date, SUM(kwh) kwh, ROUND(SUM(cout_marginal), 2) cout_marginal FROM borne_sessions "
+                "WHERE date >= date(?, '-60 day') GROUP BY date ORDER BY date", (rec["date"],))]
         if key == "cop_systeme":
             a["serie"] = serie_jours(con)
         if key in ("cop_catalogue", "cop_ratio"):
@@ -1031,6 +1175,13 @@ def cmd_daily(cfg, con, args):
     while d <= d1:
         rec = build_daily(cfg, con, d)
         d += timedelta(days=1)
+    try:
+        n = build_borne_sessions(cfg, con, d0, d1)
+        cout_borne_sessions(cfg, con, d0 - timedelta(days=1), d1)
+        if n:
+            log.info("%d session(s) de recharge traitée(s)", n)
+    except Exception as ex:
+        log.warning("Sessions de recharge : %s", ex)
     if d1 == today - timedelta(days=1):
         publish(cfg, con, rec)
 
@@ -1183,10 +1334,10 @@ def cmd_publish(cfg, con, args):
 def cmd_couts(cfg, con, args):
     rows = con.execute(
         """SELECT date, maison_kwh, kwh_t2, prix_moyen_kwh, cout_jour, cout_chauffage, cout_chauffage_marginal,
-                  cout_tp, cout_fournaise, cout_chauffeeau, cout_borne, cout_laveuse, cout_secheuse, cout_autres
+                  cout_tp, cout_fournaise, cout_chauffeeau, cout_borne, cout_cuisiniere, cout_secheuse, cout_autres
            FROM daily WHERE maison_kwh IS NOT NULL ORDER BY date DESC LIMIT ?""", (args.days,)).fetchall()
     hdr = ("date", "kWh", ">seuil", "$/kWh", "jour", "chauff", "ch.marg", "TP", "F", "CE", "borne",
-           "laveuse", "sécheuse", "autres")
+           "cuisinière", "sécheuse", "autres")
     print(" ".join(f"{h:>9}" for h in hdr))
     for r in reversed(rows):
         print(" ".join(f"{'' if x is None else (round(x, 3) if isinstance(x, float) else x):>9}" for x in tuple(r)))
@@ -1198,6 +1349,43 @@ def cmd_couts(cfg, con, args):
               f"chauffage {per['cout_chauffage']} $ (marginal {per['cout_chauffage_marginal']} $)")
     else:
         print("\nPériode : aucun événement « facture » (heatlog.py event facture --date AAAA-MM-JJ)")
+
+
+def cmd_borne(cfg, con, args):
+    """Sessions de recharge : tableau, bilan annuel, export CSV."""
+    if args.recalc:
+        d0 = date.fromisoformat(args.recalc)
+        d1 = datetime.now(cfg.tz).date() - timedelta(days=1)
+        n = build_borne_sessions(cfg, con, d0, d1)
+        cout_borne_sessions(cfg, con, d0 - timedelta(days=1), d1)
+        print(f"{n} session(s) recalculée(s) depuis le {d0}")
+    annee = args.annee or datetime.now(cfg.tz).year
+    rows = [dict(r) for r in con.execute(
+        "SELECT * FROM borne_sessions WHERE substr(date, 1, 4) = ? ORDER BY debut", (str(annee),))]
+    cols = ("date", "debut", "fin", "duree_min", "kwh", "kwh_technove", "p_max_w", "kwh_plages_pointe",
+            "prix_marginal_kwh", "cout_marginal", "prix_moyen_kwh", "cout_moyen")
+    def hm(ts):
+        return datetime.fromtimestamp(ts, cfg.tz).strftime("%H:%M") if ts else ""
+    if args.csv:
+        import csv
+        with open(args.csv, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(cols)
+            for r in rows:
+                w.writerow([hm(r[c]) if c in ("debut", "fin") else r[c] for c in cols])
+        print(f"{len(rows)} session(s) écrite(s) dans {args.csv}")
+        return
+    hdr = ("date", "début", "fin", "min", "kWh", "kWh TV", "kW max", "kWh pte", "$/kWh", "coût $", "$/kWh moy", "coût moy")
+    print(" ".join(f"{h:>10}" for h in hdr))
+    for r in rows[-args.n:]:
+        vals = [r["date"], hm(r["debut"]), hm(r["fin"]), r["duree_min"], r["kwh"], r["kwh_technove"],
+                _r((r["p_max_w"] or 0) / 1000, 1), r["kwh_plages_pointe"], r["prix_marginal_kwh"],
+                r["cout_marginal"], r["prix_moyen_kwh"], r["cout_moyen"]]
+        print(" ".join(f"{'' if v is None else v:>10}" for v in vals))
+    an = borne_annee(con, annee)
+    print(f"\n{annee} : {an['sessions']} session(s), {an['kwh']} kWh, {an['cout_marginal']} $ au prix marginal "
+          f"({an['prix_kwh']} $/kWh), {an['cout_moyen']} $ au prix moyen ; {an['kwh_plages_pointe']} kWh "
+          f"pris dans les plages 6-9 h / 16-20 h")
 
 
 def cmd_catalogue(cfg, con, args):
@@ -1269,6 +1457,11 @@ def main():
     pu.add_argument("--if-missing", action="store_true")
     pk = sp.add_parser("couts")
     pk.add_argument("--days", type=int, default=14)
+    pb = sp.add_parser("borne")
+    pb.add_argument("--annee", type=int, help="année (défaut : l'année en cours)")
+    pb.add_argument("--n", type=int, default=30, help="nombre de sessions affichées")
+    pb.add_argument("--csv", help="exporte les sessions de l'année dans ce fichier CSV")
+    pb.add_argument("--recalc", metavar="DATE", help="recalcule les sessions depuis cette date")
     pc = sp.add_parser("catalogue")
     pc.add_argument("--t", type=float, help="température extérieure (°C)")
     args = ap.parse_args()
@@ -1281,7 +1474,8 @@ def main():
         "set": lambda: cmd_set(cfg, con, args), "param": lambda: cmd_param(cfg, con, args),
         "event": lambda: cmd_event(cfg, con, args), "show": lambda: cmd_show(cfg, con, args),
         "diag": lambda: cmd_diag(cfg, con), "catalogue": lambda: cmd_catalogue(cfg, con, args),
-        "couts": lambda: cmd_couts(cfg, con, args), "publish": lambda: cmd_publish(cfg, con, args)}
+        "couts": lambda: cmd_couts(cfg, con, args), "publish": lambda: cmd_publish(cfg, con, args),
+        "borne": lambda: cmd_borne(cfg, con, args)}
     try:
         con = db_connect(cfg)
         init_db(con)
